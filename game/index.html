@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>When the Mountain Calls — an ASCII roguelike</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #141210;
+      color: #d8cbb8;
+      font-family: "DejaVu Sans Mono", "Noto Sans Mono", Menlo, Consolas, monospace;
+    }
+    body {
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 8px;
+      box-sizing: border-box;
+    }
+    canvas {
+      display: block;
+      width: min(1280px, 100vw);
+      height: auto;
+      image-rendering: pixelated;
+      background: #141210;
+      outline: none;
+    }
+    #status {
+      font-size: 14px;
+      color: #9a8f7d;
+      text-align: center;
+    }
+    noscript p {
+      color: #d8cbb8;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="game" tabindex="0" role="img" aria-label="When the Mountain Calls, an ASCII roguelike. Press Enter to begin."></canvas>
+  <p id="status" aria-live="polite">Loading…</p>
+  <noscript><p>When the Mountain Calls needs JavaScript to play.</p></noscript>
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>
