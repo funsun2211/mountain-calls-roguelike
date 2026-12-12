@@ -9,10 +9,14 @@
  * - 管理接口用 Bearer ADMIN_SECRET 保护；发码返回明文仅此一次。
  * - 管理员状态（吊销、设备重置代数）单独存 `adm:<hash>`，verify 路径永不写它：
  *   KV 最终一致 + 边缘缓存下，verify 用旧缓存整条回写也不会把吊销/重置覆盖掉。
+ * - 自助设备管理（/v1/devices、/v1/devices/unbind）：凭激活码本身鉴权。
+ *   解绑只写 adm 覆盖层（unbindLog 限频 + removedDevices 解绑标记），不改码记录，
+ *   同样防 verify 旧缓存回写把已解绑设备“复活”；每码 15 天只能自助解绑 1 次。
  *
  * KV 键：
  * - code:<sha256(码体)>  码记录（发码写；首次激活/新设备/每周 lastSeen 由 verify 写）
- * - adm:<sha256(码体)>   管理员覆盖层 { revoked, resetGen }（只由管理接口写；不存在=默认值）
+ * - adm:<sha256(码体)>   覆盖层 { revoked, resetGen, unbindLog?, removedDevices? }
+ *   （管理接口与自助解绑写；verify 永不写；不存在=默认值）
  *
  * 环境绑定（见 wrangler.toml / README）：
  * - env.CODES          KV namespace 绑定
@@ -37,6 +41,10 @@ const TOKEN_TTL_MS = 30 * 24 * 3600 * 1000;
 const MIN_SECRET_LEN = 32;
 const DEVICE_ID_RE = /^[A-Za-z0-9._:-]{8,128}$/;
 const PLAN_RE = /^[A-Za-z0-9_-]{1,40}$/;
+const UNBIND_LIMIT = 1; // 自助解绑限频：每码 15 天只能解绑 1 次，防轮流共用
+const UNBIND_WINDOW_MS = 15 * 24 * 3600 * 1000;
+const DEVICE_ID_PREFIX_LEN = 8; // 对外只暴露设备哈希前 8 位作标识
+const DEVICE_HASH_PREFIX_RE = /^[0-9a-f]{8}$/;
 
 /* ---------- 基础工具 ---------- */
 
@@ -142,19 +150,52 @@ async function timingSafeEqualStr(a, b) {
 
 const codeKey = (h) => 'code:' + h;
 const admKey = (h) => 'adm:' + h;
-const DEFAULT_ADM = Object.freeze({ revoked: false, resetGen: 0 });
+const DEFAULT_ADM = Object.freeze({ revoked: false, resetGen: 0, unbindLog: [], removedDevices: {} });
 
 async function loadState(env, h) {
   const [rawRec, rawAdm] = await Promise.all([env.CODES.get(codeKey(h)), env.CODES.get(admKey(h))]);
   const record = rawRec ? JSON.parse(rawRec) : null;
   const adm = { ...DEFAULT_ADM, ...(rawAdm ? JSON.parse(rawAdm) : {}) };
+  // 深拷贝数组/对象：DEFAULT_ADM 是共享常量，浅拷贝会让解绑标记串到其它码
+  adm.unbindLog = Array.isArray(adm.unbindLog)
+    ? adm.unbindLog.filter((t) => Number.isFinite(t)) : [];
+  adm.removedDevices = isPlainObject(adm.removedDevices) ? { ...adm.removedDevices } : {};
   if (record && !Array.isArray(record.devices)) record.devices = [];
   return { record, adm };
 }
 
-/** 只保留当前重置代数的设备（管理员 reset-devices 会递增 resetGen） */
+/** 写 adm 覆盖层：空字段不落库，保持旧数据格式兼容 */
+async function saveAdm(env, h, adm) {
+  const out = { revoked: !!adm.revoked, resetGen: adm.resetGen || 0 };
+  if (adm.unbindLog && adm.unbindLog.length) out.unbindLog = adm.unbindLog;
+  if (adm.removedDevices && Object.keys(adm.removedDevices).length) {
+    out.removedDevices = adm.removedDevices;
+  }
+  await env.CODES.put(admKey(h), JSON.stringify(out));
+}
+
+/**
+ * 当前有效设备：当前重置代数，且未被自助解绑。
+ * 解绑标记 removedDevices[hash]=解绑时刻；设备解绑后重新激活会以更晚的
+ * firstSeen 重新入列（同哈希新条目），旧条目仍被标记挡住，不会重复计数。
+ */
 function activeDevices(record, adm) {
-  return record.devices.filter((d) => (d.g || 0) === adm.resetGen);
+  return record.devices.filter((d) => {
+    if ((d.g || 0) !== adm.resetGen) return false;
+    const removedAt = adm.removedDevices[d.h];
+    return !(Number.isFinite(removedAt) && (d.firstSeen || 0) <= removedAt);
+  });
+}
+
+/** 15 天窗口内的自助解绑记录与剩余次数 */
+function unbindQuota(adm, now) {
+  const recent = adm.unbindLog.filter((t) => now - t < UNBIND_WINDOW_MS);
+  return {
+    recent,
+    remaining: Math.max(0, UNBIND_LIMIT - recent.length),
+    nextAvailableAt: recent.length >= UNBIND_LIMIT
+      ? Math.min(...recent) + UNBIND_WINDOW_MS : null,
+  };
 }
 
 /* ---------- 核心逻辑（与 HTTP 解耦，便于 Node 测试） ---------- */
@@ -269,6 +310,84 @@ export async function verifyCode(env, codeRaw, deviceId, nowMs) {
   };
 }
 
+/** 设备列表对外视图：只暴露哈希前 8 位，不含原始 deviceId/IP/地点 */
+async function devicesView(record, adm, deviceId, now) {
+  const currentHash = deviceId ? await sha256Hex(deviceId) : null;
+  const quota = unbindQuota(adm, now);
+  const devices = activeDevices(record, adm)
+    .slice()
+    .sort((a, b) => (a.firstSeen || 0) - (b.firstSeen || 0))
+    .map((d) => ({
+      id: String(d.h).slice(0, DEVICE_ID_PREFIX_LEN),
+      firstSeen: d.firstSeen || null,
+      lastSeen: d.lastSeen || null,
+      isCurrent: currentHash !== null && d.h === currentHash,
+    }));
+  return {
+    plan: record.plan,
+    expiresAt: record.expiresAt,
+    maxDevices: record.maxDevices,
+    devicesUsed: devices.length,
+    devices,
+    unbindRemaining: quota.remaining,
+    unbindLimit: UNBIND_LIMIT,
+    unbindWindowDays: UNBIND_WINDOW_MS / (24 * 3600 * 1000),
+    nextUnbindAt: quota.nextAvailableAt,
+  };
+}
+
+/** 自助查设备：凭激活码本身鉴权；deviceId 可选，传入则标记哪台是本机 */
+export async function listDevices(env, codeRaw, deviceId, nowMs) {
+  const now = nowMs || Date.now();
+  if (!isValidCodeFormat(codeRaw)) return { ok: false, error: 'invalid_code' };
+  if (deviceId != null && deviceId !== '' &&
+      (typeof deviceId !== 'string' || !DEVICE_ID_RE.test(deviceId))) {
+    return { ok: false, error: 'bad_request', message: 'deviceId 异常' };
+  }
+  const h = await sha256Hex(normalizeCode(codeRaw));
+  const { record, adm } = await loadState(env, h);
+  if (!record) return { ok: false, error: 'invalid_code' };
+  if (adm.revoked || record.revoked) return { ok: false, error: 'revoked' };
+  return { ok: true, ...(await devicesView(record, adm, deviceId || null, now)) };
+}
+
+/**
+ * 自助解绑一台设备：只写 adm 覆盖层（解绑标记 + 限频日志），不改码记录。
+ * 15 天内只能解绑 1 次；超限返回 unbind_limit。解绑后该设备下次 verify
+ * 需重新占用名额（名额满则 device_limit）。
+ */
+export async function unbindDevice(env, codeRaw, deviceIdHashPrefix, nowMs) {
+  const now = nowMs || Date.now();
+  if (!isValidCodeFormat(codeRaw)) return { ok: false, error: 'invalid_code' };
+  const prefix = String(deviceIdHashPrefix || '').trim().toLowerCase();
+  if (!DEVICE_HASH_PREFIX_RE.test(prefix)) {
+    return { ok: false, error: 'bad_request', message: 'deviceIdHashPrefix 须为 8 位十六进制' };
+  }
+  const h = await sha256Hex(normalizeCode(codeRaw));
+  const { record, adm } = await loadState(env, h);
+  if (!record) return { ok: false, error: 'invalid_code' };
+  if (adm.revoked || record.revoked) return { ok: false, error: 'revoked' };
+
+  const matches = activeDevices(record, adm)
+    .filter((d) => String(d.h).startsWith(prefix));
+  if (!matches.length) return { ok: false, error: 'device_not_found' };
+  if (matches.length > 1) return { ok: false, error: 'bad_request', message: '设备标识不唯一' };
+
+  const quota = unbindQuota(adm, now);
+  if (quota.remaining <= 0) {
+    return {
+      ok: false, error: 'unbind_limit',
+      message: '15天内只能自助换绑一次，请确认后再解绑',
+      unbindRemaining: 0, nextUnbindAt: quota.nextAvailableAt,
+    };
+  }
+
+  adm.removedDevices[matches[0].h] = now;
+  adm.unbindLog = [...quota.recent, now]; // 顺带清掉窗口外旧记录
+  await saveAdm(env, h, adm);
+  return { ok: true, ...(await devicesView(record, adm, null, now)) };
+}
+
 export async function adminAction(env, action, codeRaw) {
   if (!['revoke', 'unrevoke', 'reset-devices', 'inspect'].includes(action)) {
     return { ok: false, error: 'bad_request' };
@@ -277,12 +396,13 @@ export async function adminAction(env, action, codeRaw) {
   const h = await sha256Hex(normalizeCode(codeRaw));
   const { record, adm } = await loadState(env, h);
   if (!record) return { ok: false, error: 'invalid_code' };
-  // 只写管理员覆盖层，不碰码记录：避免与 verify 的写互相覆盖
+  // 只写管理员覆盖层，不碰码记录：避免与 verify 的写互相覆盖；
+  // saveAdm 会保留自助解绑的 unbindLog/removedDevices，不被管理操作抹掉
   if (action !== 'inspect') {
     if (action === 'revoke') adm.revoked = true;
     else if (action === 'unrevoke') adm.revoked = false;
     else if (action === 'reset-devices') adm.resetGen = (adm.resetGen || 0) + 1;
-    await env.CODES.put(admKey(h), JSON.stringify({ revoked: adm.revoked, resetGen: adm.resetGen }));
+    await saveAdm(env, h, adm);
   }
   return {
     ok: true,
@@ -412,18 +532,19 @@ export async function handleRequest(request, env, nowMs) {
     return jsonResponse(request, env, 405, { ok: false, error: 'method_not_allowed' }, { Allow: 'POST, OPTIONS' });
   }
 
+  const isPublicV1 = ['/v1/verify', '/v1/devices', '/v1/devices/unbind'].includes(path);
   let body;
   try {
-    // verify 强制 application/json：浏览器跨域发此类请求必须先过 CORS 预检，
-    // 非白名单网站无法用 text/plain “简单请求”绕过预检触发激活/绑设备副作用。
-    if (path === '/v1/verify' &&
+    // 公开接口强制 application/json：浏览器跨域发此类请求必须先过 CORS 预检，
+    // 非白名单网站无法用 text/plain “简单请求”绕过预检触发激活/绑设备/解绑副作用。
+    if (isPublicV1 &&
         !/^application\/json\s*(;|$)/i.test(request.headers.get('Content-Type') || '')) {
       return jsonResponse(request, env, 415, { ok: false, error: 'bad_request', message: 'Content-Type 须为 application/json' });
     }
-    // verify 服务端来源校验：CORS 只挡浏览器读响应，挡不住请求本身的副作用
-    // （激活/绑设备）。浏览器跨域 POST 必带 Origin，非白名单来源直接拒绝；
+    // 服务端来源校验：CORS 只挡浏览器读响应，挡不住请求本身的副作用
+    // （激活/绑设备/解绑）。浏览器跨域 POST 必带 Origin，非白名单来源直接拒绝；
     // 无 Origin 的非浏览器请求（curl/服务端）不受此限，仍靠激活码本身鉴权。
-    if (path === '/v1/verify') {
+    if (isPublicV1) {
       const origin = normOrigin(request.headers.get('Origin'));
       if (origin && !allowedOrigins(env).includes(origin)) {
         return jsonResponse(request, env, 403, { ok: false, error: 'origin_not_allowed' });
@@ -446,6 +567,19 @@ export async function handleRequest(request, env, nowMs) {
       }
       const r = await verifyCode(env, body.code, body.deviceId, nowMs);
       const status = r.ok ? 200 : (r.error === 'bad_request' ? 400 : 403);
+      return jsonResponse(request, env, status, r);
+    }
+    if (path === '/v1/devices' || path === '/v1/devices/unbind') {
+      if (await rateLimited(env.VERIFY_RATE_LIMITER, 'devices:' + clientKey)) {
+        return jsonResponse(request, env, 503,
+          { ok: false, error: 'service_unavailable', reason: 'rate_limited' }, { 'Retry-After': '60' });
+      }
+      const r = path === '/v1/devices'
+        ? await listDevices(env, body.code, body.deviceId, nowMs)
+        : await unbindDevice(env, body.code, body.deviceIdHashPrefix, nowMs);
+      const status = r.ok ? 200
+        : r.error === 'bad_request' ? 400
+        : r.error === 'device_not_found' ? 404 : 403;
       return jsonResponse(request, env, status, r);
     }
     if (path.startsWith('/admin/')) {
